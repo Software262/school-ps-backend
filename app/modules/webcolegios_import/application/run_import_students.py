@@ -85,7 +85,10 @@ class RunWebcolegiosImportStudents:
             )
         finally:
             logger.info("Limpiando staging")
-            self.service.clear_staging()
+            try:
+                self.service.clear_staging()
+            except Exception as cleanup_exc:
+                logger.error("Error al limpiar staging: {}", cleanup_exc)
 
         logger.info(
             "Importacion estudiantes finalizada: insertados={}, actualizados={}, omitidos={}, pendientes={}, errores={}",

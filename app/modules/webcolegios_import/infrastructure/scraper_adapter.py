@@ -2,7 +2,9 @@ import os
 import re
 import tempfile
 import time
+import unicodedata
 import urllib.parse
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 import requests
@@ -50,7 +52,7 @@ PERSON_PATTERN = re.compile(
 )
 
 TEACHER_PATTERN = re.compile(
-    r"^\s*(?:(\d+)\s+)?(\d{5,15})\s+([A-Z\u00c0-\u017f][A-Z\u00c0-\u017f\s]+?)\s*$",
+    r"^\s*(?:(\d+)\s+)?([\d.]{5,20})\s+([A-Z\u00c0-\u017f][A-Z\u00c0-\u017f\s.,\-\(\)]+?)(?:\s+(?:[A-Z0-9]{1,4}|DOCENTE|PRIMARIA|BACHILLERATO|COMPLETA|MAÑANA|TARDE))?\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -90,6 +92,7 @@ class WebcolegiosScraperAdapter:
         with tempfile.TemporaryDirectory(prefix="school_ps_webcolegios_http_") as temp_dir:
             students = []
             teachers = []
+            session = None
 
             if mode in ("all", "students"):
                 session = self._authenticate_requests(url, usuario, contrasena)
@@ -101,7 +104,8 @@ class WebcolegiosScraperAdapter:
                 )
 
             if mode in ("all", "teachers"):
-                session = self._authenticate_requests(url, usuario, contrasena)
+                if session is None:
+                    session = self._authenticate_requests(url, usuario, contrasena)
                 holders_pdf = self._download_listing_pdf(
                     session, url, "Estudiantes", temp_dir, "titulares_maestro.pdf"
                 )
@@ -152,10 +156,10 @@ class WebcolegiosScraperAdapter:
         captcha_answer = self._solve_math_captcha(self._find_captcha_text(response.text))
 
         for key in ("identidad", "identidad1"):
-            if key in data or key == "identidad":
+            if key in data:
                 data[key] = usuario
         for key in ("clave", "clave1", "password"):
-            if key in data or key == "clave":
+            if key in data:
                 data[key] = contrasena
         for key in ("nivel", "nivel1"):
             if key in data:
@@ -516,19 +520,16 @@ class WebcolegiosScraperAdapter:
         return str(result)
 
     def _accept_welcome_modal(self, page) -> None:
-        end = time.time() + 20
-        while time.time() < end:
-            try:
-                button = page.locator(
-                    "//input[@type='submit' and @value='Acceder']"
-                ).first
-                if button.is_visible(timeout=500) and button.is_enabled():
-                    button.click()
-                    break
-            except Exception:
-                pass
-            time.sleep(0.5)
-        time.sleep(2)
+        try:
+            button = page.locator(
+                "//input[@type='submit' and @value='Acceder']"
+            ).first
+            button.wait_for(state="visible", timeout=5000)
+            if button.is_enabled():
+                button.click()
+                page.wait_for_load_state("domcontentloaded", timeout=5000)
+        except Exception:
+            pass
 
     def _verify_login_successful(self, page) -> bool:
         url_actual = page.url.lower()
@@ -614,8 +615,8 @@ class WebcolegiosScraperAdapter:
         xpath = (
             f"//{tag}[contains("
             "translate(normalize-space(text()),"
-            "'ABCDEFGHIJKLMNOPQRSTUVWXYZÃÃ‰ÃÃ“ÃšÃ‘',"
-            "'abcdefghijklmnopqrstuvwxyzÃ¡Ã©Ã­Ã³ÃºÃ±'),"
+            "'ABCDEFGHIJKLMNOPQRSTUVWXYZÁÉÍÓÚÑ',"
+            "'abcdefghijklmnopqrstuvwxyzáéíóúñ'),"
             f"'{text_lower}')]"
         )
         try:
@@ -669,7 +670,7 @@ class WebcolegiosScraperAdapter:
                 if element.evaluate("node => node.tagName.toLowerCase()") == "label":
                     for_attr = element.get_attribute("for")
                     checkbox = (
-                        page.locator(f"id={for_attr}")
+                        page.locator(f"#{for_attr}")
                         if for_attr
                         else element.locator("input").first
                     )
@@ -817,25 +818,117 @@ class WebcolegiosScraperAdapter:
             for record in records
         ]
 
+    def _find_best_matching_teacher(
+        self, holder_name: str, records: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        norm_holder = self._normalize_name(holder_name)
+        if not norm_holder:
+            return None
+
+        # 1. Coincidencia exacta normalizada (sin tildes ni espacios)
+        for record in records:
+            if self._normalize_name(record.get("nombre", "")) == norm_holder:
+                logger.info(
+                    "Cruce titular '{}': match exacto con nomina '{}' (doc={})",
+                    holder_name,
+                    record.get("nombre"),
+                    record.get("documento"),
+                )
+                return record
+
+        # 2. Coincidencia por tokens / palabras sin tildes ni duplicados
+        words_holder = set(self._clean_tokens(holder_name))
+        best_match = None
+        best_score = 0.0
+
+        for record in records:
+            clean_doc = record.get("nombre", "")
+            norm_doc = self._normalize_name(clean_doc)
+            if not norm_doc:
+                continue
+
+            words_doc = set(self._clean_tokens(clean_doc))
+            if words_holder and words_doc:
+                inter = words_holder.intersection(words_doc)
+                # Si coinciden todos los tokens de uno en el otro
+                if words_doc.issubset(words_holder) or words_holder.issubset(words_doc):
+                    logger.info(
+                        "Cruce titular '{}': match por subconjunto con nomina '{}' (doc={})",
+                        holder_name,
+                        clean_doc,
+                        record.get("documento"),
+                    )
+                    return record
+                # Si coinciden al menos 2 palabras clave (ej: 2 apellidos o 1 apellido + 1 nombre)
+                if len(inter) >= 2 and (
+                    len(inter) >= len(words_holder) - 1 or len(inter) >= len(words_doc) - 1
+                ):
+                    logger.info(
+                        "Cruce titular '{}': match por interseccion ({}) con nomina '{}' (doc={})",
+                        holder_name,
+                        inter,
+                        clean_doc,
+                        record.get("documento"),
+                    )
+                    return record
+
+            # 3. Coincidencia difusa (Fuzzy similarity) con soporte fonetico Y/J
+            score = SequenceMatcher(None, norm_holder, norm_doc).ratio()
+            norm_holder_alt = norm_holder.replace("y", "j")
+            norm_doc_alt = norm_doc.replace("y", "j")
+            alt_score = SequenceMatcher(None, norm_holder_alt, norm_doc_alt).ratio()
+            effective_score = max(score, alt_score)
+
+            if effective_score > best_score:
+                best_score = effective_score
+                best_match = record
+
+        # Umbral de similitud difusa del 75%
+        if best_score >= 0.75 and best_match:
+            logger.info(
+                "Cruce titular '{}': match fuzzy ({:.2f}) con nomina '{}' (doc={})",
+                holder_name,
+                best_score,
+                best_match.get("nombre"),
+                best_match.get("documento"),
+            )
+            return best_match
+
+        logger.warning(
+            "Cruce titular '{}': SIN MATCH en nomina. Mejor candidato: '{}' (doc={}, score={:.2f})",
+            holder_name,
+            best_match.get("nombre") if best_match else "ninguno",
+            best_match.get("documento") if best_match else "",
+            best_score,
+        )
+        return None
+
     def _build_teachers(
         self, records: list[dict[str, Any]], holders: list[dict[str, str]]
     ) -> list[ScrapedTeacher]:
-        teachers_by_name = {
-            self._normalize_name(record.get("nombre", "")): record
-            for record in records
-            if self._normalize_name(record.get("nombre", ""))
-        }
-
         teachers = []
+
+        logger.info(
+            "PDF WebColegios: nomina de docentes disponible ({} registros): {}",
+            len(records),
+            [f"{r.get('documento')}: {r.get('nombre')}" for r in records],
+        )
+        logger.info(
+            "PDF WebColegios: titulares a cruzar ({} registros): {}",
+            len(holders),
+            [f"{h.get('grado_nombre')} - {h.get('titular_nombre')}" for h in holders],
+        )
+
         for holder in holders:
             holder_name = holder.get("titular_nombre", "")
-            personal_record = teachers_by_name.get(self._normalize_name(holder_name))
+            personal_record = self._find_best_matching_teacher(holder_name, records)
             document = personal_record.get("documento", "") if personal_record else ""
             subject = (
                 personal_record.get("asignatura")
                 if personal_record
                 else "SIN ASIGNATURA"
             )
+
             teachers.append(
                 ScrapedTeacher(
                     nombre=holder_name,
@@ -852,6 +945,7 @@ class WebcolegiosScraperAdapter:
                     },
                 )
             )
+
         return teachers
 
     def _try_extract_teacher_personal_records(
@@ -922,12 +1016,12 @@ class WebcolegiosScraperAdapter:
             return []
 
         pattern = re.compile(
-            r"Jornada\s*:\s*(?P<jornada>.*?)\s+"
-            r"Grado\s*:\s*(?P<grado>.*?)\s+"
-            r"Curso\s*:\s*(?P<curso>.*?)\s+"
-            r"Sede\s*:\s*(?P<sede>.*?)\s+"
-            r"Titular\s*:\s*(?P<titular>.*?)(?=\s+Fecha\s*:|\s+Jornada\s*:|$)",
-            re.IGNORECASE | re.DOTALL,
+            r"Jornada\s*:\s*(?P<jornada>[^\r\n]+?)\s+"
+            r"Grado\s*:\s*(?P<grado>[^\r\n]+?)\s+"
+            r"Curso\s*:\s*(?P<curso>[^\r\n]+?)\s+"
+            r"Sede\s*:\s*(?P<sede>[^\r\n]+?)\s+"
+            r"Titular\s*:\s*(?P<titular>[^\r\n]+?)(?=\s+Fecha\s*:|\s+Jornada\s*:|\s+DATOS\b|\s+APELLIDOS\b|$)",
+            re.IGNORECASE,
         )
 
         return [
@@ -979,10 +1073,6 @@ class WebcolegiosScraperAdapter:
     ) -> list[dict[str, Any]]:
         if not pdf_path or not os.path.exists(pdf_path):
             return []
-        try:
-            import pdfplumber
-        except ImportError as exc:
-            raise RuntimeError("pdfplumber no esta instalado.") from exc
 
         all_records = []
         with pdfplumber.open(pdf_path) as pdf:
@@ -1074,11 +1164,17 @@ class WebcolegiosScraperAdapter:
                     continue
 
                 name = self._clean_name(match.group(3))
-                document = match.group(2).strip()
+                document = re.sub(r"\D", "", match.group(2)).strip()
                 if name and document:
+                    raw_consec = match.group(1)
+                    try:
+                        consecutivo = int(raw_consec) if raw_consec else 0
+                    except ValueError:
+                        consecutivo = 0
+
                     records.append(
                         {
-                            "consecutivo": int(match.group(1) or 0),
+                            "consecutivo": consecutivo,
                             "documento": document,
                             "nombre": name,
                             "jornada": state["jornada"],
@@ -1157,13 +1253,45 @@ class WebcolegiosScraperAdapter:
         match = re.search(pattern, text, re.IGNORECASE)
         return match.group(1).strip() if match else None
 
+    def _strip_accents(self, text: str) -> str:
+        return "".join(
+            c for c in unicodedata.normalize("NFKD", text)
+            if unicodedata.category(c) != "Mn"
+        )
+
     def _clean_name(self, name: str) -> str:
         cleaned = re.sub(r"\s+", " ", name).strip()
         cleaned = re.sub(r"[^A-Za-z\u00c0-\u017f\s]", "", cleaned).strip()
-        return cleaned[:150]
+
+        # Descartar cadenas que provienen de cabeceras de tabla, valores nulos o sobrepasan el largo normal
+        upper = cleaned.upper()
+        stop_words = [
+            "DATOS",
+            "SOLICITADOS",
+            "APELLIDOS",
+            "NOMBRES",
+            "FECHA",
+            "CODIGO",
+            "SIN ASIGNAR",
+            "NO ASIGNADO",
+            "PENDIENTE",
+            "VACANTE",
+        ]
+        if any(sw in upper for sw in stop_words) or len(cleaned) > 60:
+            return ""
+
+        # Deduplicar palabras repetidas en el nombre (ej: "MONTAÑEZ CARRILLO GLENDA CARRILLO" -> "MONTAÑEZ CARRILLO GLENDA")
+        words = list(dict.fromkeys(cleaned.split()))
+        return " ".join(words)[:150]
+
+    def _clean_tokens(self, name: str) -> list[str]:
+        cleaned = self._strip_accents(self._clean_name(name)).upper()
+        return cleaned.split()
 
     def _normalize_name(self, name: str) -> str:
-        return re.sub(r"\s+", "", self._clean_name(name)).lower()
+        clean = self._clean_name(name)
+        without_accents = self._strip_accents(clean).lower()
+        return re.sub(r"\s+", "", without_accents)
 
     def _map_course(self, code: str) -> str:
         try:

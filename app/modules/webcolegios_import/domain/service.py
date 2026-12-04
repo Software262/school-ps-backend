@@ -216,13 +216,15 @@ class WebcolegiosImportService:
                 return
 
             existing_by_name = self.repository.find_teacher_by_name(name)
-            existing_document = (
-                normalize_document(existing_by_name.documento)
-                if existing_by_name
-                else ""
-            )
-            if existing_by_name and existing_document:
-                teacher.documento = existing_document
+            if existing_by_name:
+                existing_document = normalize_document(existing_by_name.documento)
+                if not existing_document and document:
+                    existing_by_name.documento = document
+                    self.repository.session.add(existing_by_name)
+                    self.repository.session.commit()
+                elif existing_document:
+                    teacher.documento = existing_document
+
                 self._register_teacher(
                     summary,
                     teacher,
@@ -232,16 +234,7 @@ class WebcolegiosImportService:
                 summary.docentes_omitidos += 1
                 return
 
-            if not document:
-                self._register_teacher(
-                    summary,
-                    teacher,
-                    "PENDIENTE_DATOS",
-                    self._build_missing_document_observation(teacher, name),
-                )
-                return
-
-            if self.repository.find_teacher_by_document(document):
+            if document and self.repository.find_teacher_by_document(document):
                 self._register_teacher(
                     summary,
                     teacher,
@@ -252,8 +245,13 @@ class WebcolegiosImportService:
                 return
 
             self.repository.create_teacher(name, document, subject)
+            observation = (
+                "Docente insertado desde WebColegios."
+                if document
+                else "Docente titular insertado desde WebColegios con documento pendiente."
+            )
             self._register_teacher(
-                summary, teacher, "INSERTADO", "Docente insertado desde WebColegios."
+                summary, teacher, "INSERTADO", observation
             )
             summary.docentes_insertados += 1
         except Exception as exc:
